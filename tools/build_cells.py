@@ -35,6 +35,10 @@ does what AGENTS.md says where a person would otherwise be asked:
   --review-wait minutes. What is drawn ahead is kept, and the next run sends it first.
 - 20 uploads in 24 hours: the drawn cell keeps its lock (48 hours) and the upload is tried again
   every hour.
+- New terms (terms_needed), a login that stopped working (bad_token, or preflight's login line),
+  no login, or a clone older than the service needs (update_needed): only a person can mend
+  those, so it says what to run, sends a desktop notice, and asks again every 5 minutes until it
+  is mended, keeping a drawn cell's lock. Then it goes on by itself. --until ends the wait.
 - A failed quality check, a missing piece on this machine or a refusal it does not know stops
   the run, and the lock is given back.
 - Ctrl-C stops the running command and gives the cell back, except while it is being sent.
@@ -79,10 +83,20 @@ FLAT_IN_A_ROW = 5
 LIMITS = {
     "too_many_locks": "you already hold a cell. Finish it or rutor release it",
     "sheet_closed": "the sheet is closed",
-    "update_needed": "this clone is older than the sheet needs: update it and install again",
-    "bad_token": "the login has stopped working: rutor login, by a person",
-    "no_token": "this machine is not logged in: rutor login, by a person",
 }
+
+# Refusals only a person can mend, and what they run. The run does not end on one: it keeps any
+# lock it holds, says what to run, and asks again every PERSON_WAIT_S until it is mended or --until
+# comes. A run at night is then still going in the morning, a minute after the person has done it.
+PERSON_NEEDED = {
+    "terms_needed": "new terms: read TERMS.md, then rutor terms --accept (not rutor login)",
+    "bad_token": "the login has stopped working: rutor login",
+    "no_token": "this machine is not logged in: rutor login",
+    "update_needed": "this clone is older than the service needs: git pull, then pip install -e \"cli[render]\"",
+}
+PERSON_WAIT_S = 300
+# How often the waiting is said again in the log, once it has been said.
+PERSON_REMIND_S = 3600
 
 Cell = tuple[int, int]
 
@@ -203,6 +217,33 @@ def refusal(out: str) -> str:
     return found.group(1) if found else ""
 
 
+def notify(text: str) -> None:
+    """A desktop notice, where there is a desktop. Nothing happens where there is none."""
+    if shutil.which("notify-send") is None:
+        return
+    try:
+        subprocess.run(["notify-send", "--urgency=critical", "build_cells", text], timeout=10, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def wait_for_person(reason: str, step: str, held: str, waited: float) -> float:
+    """One wait for a person to mend `reason`. Returns the seconds waited so far, this one included.
+
+    held: what is kept meanwhile, in words. Raises Stop at --until: the run then ends as one that
+    needs a person, and keeps what it holds."""
+    if waited == 0:
+        text = f"{step} needs a person: {PERSON_NEEDED[reason]}. {held}"
+        say(f"WAITING FOR YOU: {text}. Asking again every {PERSON_WAIT_S // 60} min; the run goes on by itself once it is done.")
+        notify(text)
+    elif waited % PERSON_REMIND_S < PERSON_WAIT_S:
+        say(f"still waiting for you ({int(waited // 60)} min): {PERSON_NEEDED[reason]}")
+    if not nap(PERSON_WAIT_S):
+        raise Stop(f"--until came while {step} waited for a person: {PERSON_NEEDED[reason]}. {held}", keep_lock=True)
+    return waited + PERSON_WAIT_S
+
+
 def cheap_hour(out: str) -> datetime | None:
     found = re.search(r"^cheapest_hour_start: (\S+)$", out, flags=re.MULTILINE)
     if not found:
@@ -313,7 +354,13 @@ def next_cell(free: list[Cell], drawn: set[Cell], near: Cell, tried: set[Cell]) 
 def claim(sheet: str, cell: Cell | None) -> tuple[str, Cell | None, str]:
     """Claim a cell, or the one rutor claim --next picks. Returns (claimed|pass|waiting|none, cell, detail)."""
     args = ["claim", sheet, cell_text(cell)] if cell else ["claim", sheet, "--next"]
-    code, out = run_step(*args)
+    waited = 0.0
+    while True:
+        code, out = run_step(*args)
+        reason = refusal(out) if code == 2 else ""
+        if reason not in PERSON_NEEDED:
+            break
+        waited = wait_for_person(reason, f"rutor {' '.join(args)}", "Nothing is locked meanwhile", waited)
     if code == 0:
         found = re.search(r"^claimed: \S+ (\d+)_(\d+) ", out, flags=re.MULTILINE)
         if not found:
@@ -371,9 +418,15 @@ def send(sheet: str, cell: Cell) -> str:
     """Upload a drawn cell this user holds. Returns its url. A Stop here keeps the lock: the cell
     may have reached the service, and it is drawn."""
     name = cell_text(cell)
+    waited = 0.0
     while True:
         code, out = run_step("upload", sheet, name)
-        if not (code == 2 and refusal(out) == "daily_limit"):
+        reason = refusal(out) if code == 2 else ""
+        if reason in PERSON_NEEDED:
+            held = f"{name} is drawn and keeps its lock (48 hours from the claim)"
+            waited = wait_for_person(reason, f"rutor upload {sheet} {name}", held, waited)
+            continue
+        if reason != "daily_limit":
             break
         say(f"20 uploads in 24 hours is the limit for a new builder; trying {name} again in an hour")
         if not nap(UPLOAD_RETRY.total_seconds()):
@@ -494,6 +547,23 @@ def send_ahead(sheet: str, ahead: list[Cell]) -> tuple[list[str], list[str]]:
     return sent, passed
 
 
+def preflight(sheet: str) -> None:
+    """rutor preflight. A login that alone is missing is waited for, as a claim waits; any other
+    missing line stops the run before anything is claimed."""
+    waited = 0.0
+    while True:
+        code, out = run_step("preflight", "--sheet", sheet)
+        if code == 0:
+            return
+        missing = re.findall(r"^check: (.+?) missing(.*)$", out, flags=re.MULTILINE)
+        if len(missing) == 1 and missing[0][0] == "login":
+            reason = refusal(missing[0][1]) or "no_token"
+            if reason in PERSON_NEEDED:
+                waited = wait_for_person(reason, "rutor preflight", "Nothing is claimed meanwhile", waited)
+                continue
+        raise Stop("preflight has a line that says missing (above). Fix it first; nothing was claimed.")
+
+
 def whoami() -> str:
     code, out = run_step("whoami")
     found = re.search(r"^login: (\S+)", out, flags=re.MULTILINE)
@@ -588,9 +658,7 @@ def main(argv: list[str] | None = None) -> int:
         return found
 
     try:
-        code, _out = run_step("preflight", "--sheet", sheet)
-        if code != 0:
-            raise Stop("preflight has a line that says missing (above). Fix it first; nothing was claimed.")
+        preflight(sheet)
         locks = held_locks()
         here = marked(sheet)
         resume: Cell | None = here if (sheet, here) in locks else None

@@ -45,7 +45,8 @@ class Fake:
         self.calls.append(" ".join(args))
         command = args[0]
         if command == "preflight":
-            return self.table.get(("preflight", None), [(0, "check: gpu ok")])[0]
+            queue = self.table.get(("preflight", None), [(0, "check: gpu ok")])
+            return queue.pop(0) if len(queue) > 1 else queue[0]
         if command == "status":
             return 0, self.status
         if command == "grid":
@@ -84,6 +85,8 @@ class BuildCellsTests(unittest.TestCase):
         fake = Fake(table, status, grid, login)
         module.rutor = fake
         module.nap = lambda seconds: nap
+        self.notices = []
+        module.notify = self.notices.append
         module.time.sleep = lambda seconds: None
         module.NETWORK_PAUSE_S = 0
         tmp = tempfile.TemporaryDirectory()
@@ -443,6 +446,64 @@ class BuildCellsTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse(releases(calls))
         self.assertIn("the sheet is closed", out)
+
+    # ---- refusals only a person can mend: wait for them, keep what is held
+
+    TERMS = "error: refused: terms_needed: Say yes to the terms of 2026-11-25 first. Update rutor (git pull, install it again), then run rutor terms. Any lock you hold is kept."
+
+    def test_new_terms_at_a_claim_wait_for_a_person_then_go_on(self):
+        code, calls, out = self.run_cells({("claim", "85_65"): [(2, self.TERMS), (2, self.TERMS), (0, "claimed: s 85_65 expires x")]})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(claims(calls), ["85_65", "85_65", "85_65"])
+        self.assertEqual(uploads(calls), ["85_65"])
+        self.assertFalse(releases(calls))
+        self.assertIn("WAITING FOR YOU", out)
+        self.assertIn("rutor terms --accept", out)
+        self.assertEqual(len(self.notices), 1, "one desktop notice, not one each ask")
+
+    def test_new_terms_at_an_upload_wait_with_the_drawn_cell_locked(self):
+        code, calls, out = self.run_cells({("upload", "85_65"): [(2, self.TERMS), (0, "uploaded: x\nurl: u")]})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(uploads(calls), ["85_65", "85_65"])
+        self.assertEqual(sum(c.startswith("render") for c in calls), 1, "not drawn again")
+        self.assertFalse(releases(calls))
+        self.assertFalse(self.mark.exists())
+
+    def test_until_ends_the_wait_for_a_person_keeping_the_drawn_cell(self):
+        code, calls, out = self.run_cells({("upload", "85_65"): [(2, self.TERMS)]}, nap=False)
+        self.assertEqual(code, 1, "it ended needing a person")
+        self.assertFalse(releases(calls))
+        self.assertTrue(self.mark.exists(), "the next run here sends it")
+        self.assertIn("keeps its lock", out)
+
+    def test_until_ends_the_wait_for_a_person_at_a_claim_with_nothing_locked(self):
+        code, calls, out = self.run_cells({("claim", "85_65"): [(2, "refused: bad_token: GitHub does not accept this token.")]}, nap=False)
+        self.assertEqual(code, 1)
+        self.assertFalse(releases(calls))
+        self.assertIn("rutor login", out)
+
+    def test_an_old_clone_waits_for_an_update(self):
+        code, calls, out = self.run_cells({("claim", "85_65"): [(2, "refused: update_needed: x"), (0, "claimed: s 85_65 expires x")]})
+        self.assertEqual(code, 0, out)
+        self.assertIn("git pull", out)
+
+    def test_a_dead_login_in_preflight_alone_is_waited_for(self):
+        dead = "check: gpu ok\ncheck: login missing refused: bad_token: GitHub does not accept this token. Log in again: rutor login."
+        code, calls, out = self.run_cells({("preflight", None): [(3, dead), (3, dead), (0, "check: login ok")]})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sum(c.startswith("preflight") for c in calls), 3)
+        self.assertEqual(claims(calls), ["85_65"])
+
+    def test_no_login_in_preflight_is_waited_for(self):
+        code, calls, out = self.run_cells({("preflight", None): [(3, "check: login missing not logged in: run rutor login"), (0, "ok")]})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(claims(calls), ["85_65"])
+
+    def test_a_dead_login_beside_another_missing_line_stops(self):
+        out3 = "check: cesium token missing x\ncheck: login missing refused: bad_token: x"
+        code, calls, out = self.run_cells({("preflight", None): [(3, out3)]})
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, ["preflight --sheet stockholm-norr"])
 
     def test_ctrl_c_in_the_render_gives_the_cell_back(self):
         code, calls, out = self.run_cells({("render", "85_65"): [KeyboardInterrupt()]})
