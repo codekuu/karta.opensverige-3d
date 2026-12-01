@@ -80,7 +80,7 @@ def uploads(calls):
 
 
 class BuildCellsTests(unittest.TestCase):
-    def run_cells(self, table, argv=("stockholm-norr", "85_65", "--count", "1"), status="locks: 0", grid=None, nap=True, marked=None, ahead=(), login="codekuu"):
+    def run_cells(self, table, argv=("stockholm-norr", "85_65", "--count", "1"), status="locks: 0", grid=None, nap=True, marked=None, ahead=(), login="codekuu", skip=()):
         module = load()
         fake = Fake(table, status, grid, login)
         module.rutor = fake
@@ -94,7 +94,10 @@ class BuildCellsTests(unittest.TestCase):
         module.ROOT = Path(tmp.name)
         self.mark = Path(tmp.name) / "work" / argv[0] / module.CLAIM_FILE
         self.ahead_file = Path(tmp.name) / "work" / argv[0] / module.AHEAD_FILE
+        self.skip_file = Path(tmp.name) / "work" / argv[0] / module.SKIP_FILE
         self.mark.parent.mkdir(parents=True, exist_ok=True)
+        if skip:
+            self.skip_file.write_text("".join(f"{name}\n" for name in skip))
         if marked:
             self.mark.write_text(marked + "\n")
         for name in ahead:
@@ -218,17 +221,6 @@ class BuildCellsTests(unittest.TestCase):
         self.assertEqual(claims(calls), ["85_65", "85_65"])
         self.assertEqual([c.split()[2] for c in calls if c.startswith("render")], ["85_65"])
         self.assertEqual(uploads(calls), ["85_65"])
-
-    def test_two_parts_split_the_sheet_like_a_chessboard(self):
-        module = load()
-        free = [(c, r) for c in range(4) for r in range(4)]
-        module.PART = (1, 2)
-        one = {module.next_cell([cell], set(), (0, 0), set()) for cell in free} - {None}
-        module.PART = (2, 2)
-        two = {module.next_cell([cell], set(), (0, 0), set()) for cell in free} - {None}
-        self.assertEqual(len(one), 8)
-        self.assertEqual(len(two), 8)
-        self.assertFalse(one & two)
 
     def test_the_mark_is_cleared_when_the_cell_is_sent(self):
         # That it is written on the claim shows below, where the cell keeps its lock.
@@ -417,11 +409,43 @@ class BuildCellsTests(unittest.TestCase):
 
     # ---- stops
 
-    def test_a_failed_check_is_not_sent_and_the_cell_is_given_back(self):
-        code, calls, out = self.run_cells({("redraw", "85_65"): [(5, "check: tiles too flat")]})
-        self.assertEqual(code, 1)
-        self.assertFalse(uploads(calls))
+    def test_a_failed_check_is_not_sent_given_back_skipped_and_the_run_goes_on(self):
+        code, calls, out = self.run_cells({("redraw", "85_65"): [(5, "check: no match with the source: peak 0.033 (limit 0.04)")]})
+        self.assertEqual(code, 0, out)
         self.assertEqual(releases(calls), ["85_65"])
+        self.assertEqual(uploads(calls), ["85_66"])
+        self.assertEqual(self.skip_file.read_text().split(), ["85_65"])
+        self.assertIn("85_65 failed the quality check", out)
+
+    def test_a_cell_that_failed_in_an_earlier_run_is_passed_by(self):
+        code, calls, out = self.run_cells({}, argv=("stockholm-norr", "85_65", "--count", "2"), skip=("85_66",))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(claims(calls), ["85_65", "85_67"])
+        grid = hand_grid({(85, 66), (85, 67)})
+        for c in grid["cells"]:
+            if (c[0], c[1]) == (85, 65):
+                c[2], c[3], c[4] = "vantar", "codekuu", "2026-11-27T18:00:00Z"
+        code, calls, out = self.run_cells({}, argv=("stockholm-norr", "--count", "1"), grid=grid, skip=("85_66",))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(claims(calls), ["85_67"])
+
+    def test_a_cell_drawn_ahead_that_fails_is_skipped_with_nothing_to_give_back(self):
+        wait = (2, "error: refused: too_many_waiting: Five of your cells are waiting for review.")
+        code, calls, out = self.run_cells(
+            {("claim", "85_66"): [wait], ("redraw", "85_66"): [(5, "check: x")], ("claim", "85_67"): [(2, "refused: no_cell: x")]},
+            argv=("stockholm-norr", "85_65", "--count", "2"),
+            grid=hand_grid(set()),
+        )
+        self.assertFalse(releases(calls))
+        self.assertEqual(self.skip_file.read_text().split(), ["85_66"])
+        self.assertFalse(self.ahead_file.exists())
+
+    def test_three_failed_checks_in_a_row_stop_the_run(self):
+        table = {("redraw", f"85_{r}"): [(5, "check: x")] for r in range(60, 70)}
+        code, calls, out = self.run_cells(table, argv=("stockholm-norr", "85_60"))
+        self.assertEqual(code, 1, out)
+        self.assertEqual(releases(calls), ["85_60", "85_61", "85_62"])
+        self.assertIn("3 cells in a row failed the quality check", out)
 
     def test_a_render_that_fails_gives_the_cell_back(self):
         code, calls, out = self.run_cells({("render", "85_65"): [(3, "error: Cesium ion quota is used up")]})

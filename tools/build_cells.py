@@ -7,13 +7,9 @@
 
 Where it starts:
 - A cell a run on this machine claimed and did not finish (it was cut off, a power cut) is
-  finished first. A cell the account holds that no run here claimed is the other machine's,
-  and is left alone.
-
-Two machines on one login: start one with --part 1/2 and the other with --part 2/2. They split
-the sheet like a chessboard, so they never draw the same cell. A builder who is not trusted may
-hold one cell at a time; while the other machine holds it (too_many_locks), this one draws ahead,
-as it does while five cells wait for review, and sends when the service takes another.
+  finished first. A cell the account holds that no run here claimed is another machine's, and
+  is left alone. While another machine holds the account's one cell (too_many_locks), this one
+  draws ahead, as it does while five cells wait for review, and sends when the service takes another.
 - Then the cell given, and the line from it (down unless --step says otherwise) until the line ends.
 - With no cell given, on from the newest cell drawn ahead, else this login's newest cell on the
   sheet. With neither, the cell `rutor claim --next` picks: a free cell beside one on the map.
@@ -39,8 +35,12 @@ does what AGENTS.md says where a person would otherwise be asked:
   no login, or a clone older than the service needs (update_needed): only a person can mend
   those, so it says what to run, sends a desktop notice, and asks again every 5 minutes until it
   is mended, keeping a drawn cell's lock. Then it goes on by itself. --until ends the wait.
-- A failed quality check, a missing piece on this machine or a refusal it does not know stops
-  the run, and the lock is given back.
+- A cell whose redraw fails the quality check is given back and passed by, never sent. Its
+  picture is kept. The seed is fixed per cell, so it would fail again: it is written to
+  work/<sheet>/build_cells.skip and later runs pass it by too. Delete a line there to try that
+  cell again. Three failures in a row stop the run: something is wrong beyond one cell.
+- A missing piece on this machine or a refusal it does not know stops the run, and the lock is
+  given back.
 - Ctrl-C stops the running command and gives the cell back, except while it is being sent.
 - On Linux the machine does not sleep while it runs, not even with the lid closed.
 - kill, or closing the terminal, stops it as Ctrl-C does.
@@ -78,6 +78,7 @@ SE3_LONGEST_WAIT = timedelta(hours=24)
 # The service answers a daily limit with Retry-After: 3600.
 UPLOAD_RETRY = timedelta(hours=1)
 FLAT_IN_A_ROW = 5
+FAILED_IN_A_ROW = 3
 
 # What a refusal that stops the run means, in a sentence. Nothing was locked by any of them.
 LIMITS = {
@@ -328,22 +329,13 @@ def beside(cell: Cell, cells: set[Cell]) -> bool:
     return any((col + dc, row + dr) in cells for dc in (-1, 0, 1) for dr in (-1, 0, 1) if dc or dr)
 
 
-# Two machines on one login: --part 1/2 and --part 2/2 split the sheet like a chessboard, so they
-# draw in the same area and never the same cell. None: every cell is this machine's.
-PART: tuple[int, int] | None = None
-
-
-def in_part(cell: Cell) -> bool:
-    return PART is None or (cell[0] + cell[1]) % PART[1] == PART[0] - 1
-
-
 def next_cell(free: list[Cell], drawn: set[Cell], near: Cell, tried: set[Cell]) -> Cell | None:
     """The free cell to build next: beside something drawn if any is, and nearest `near`.
 
     Ties go to the row above, then the left. Cells this run has tried already are not taken again:
     the public grid can be a minute behind what this run did.
     """
-    left = [cell for cell in free if cell not in tried and in_part(cell)]
+    left = [cell for cell in free if cell not in tried]
     if not left:
         return None
     pool = [cell for cell in left if beside(cell, drawn)] or left
@@ -383,9 +375,9 @@ def claim(sheet: str, cell: Cell | None) -> tuple[str, Cell | None, str]:
 
 
 def draw(sheet: str, cell: Cell, *, cheap: bool, locked: bool) -> tuple[str, str]:
-    """Render and redraw a cell. Returns ("drawn", "") or ("flat", detail). Raises Stop.
+    """Render and redraw a cell. Returns ("drawn", ""), ("flat", detail) or ("failed", detail). Raises Stop.
 
-    locked: this user holds the cell, and a flat one is given back. A cell drawn ahead is held by
+    locked: this user holds the cell, and a flat or failed one is given back. A cell drawn ahead is held by
     nobody: there is nothing to give back, and it is claimed only when it can be sent.
     """
     name = cell_text(cell)
@@ -408,7 +400,9 @@ def draw(sheet: str, cell: Cell, *, cheap: bool, locked: bool) -> tuple[str, str
         say(f"the SE3 price is high; {held}, waiting until {until.astimezone():%Y-%m-%d %H:%M}")
         time.sleep((until - now).total_seconds())
     if code == 5:
-        raise Stop(f"{name} failed the quality check (the check: lines above). It is not sent.")
+        if locked:
+            release(sheet, cell)
+        return "failed", f"{'given back; ' if locked else ''}the redraw is {ROOT / 'work' / sheet / f'{name}.png'}"
     if code != 0:
         raise Stop(f"rutor redraw {sheet} {name} exited {code}")
     return "drawn", ""
@@ -447,7 +441,7 @@ def send(sheet: str, cell: Cell) -> str:
 
 
 def build(sheet: str, cell: Cell, *, cheap: bool, drawn_already: bool = False) -> tuple[str, str]:
-    """Draw and send a cell this user holds. Returns (built|flat, detail). Raises Stop.
+    """Draw and send a cell this user holds. Returns (built|flat|failed, detail). Raises Stop.
 
     drawn_already: the cell was drawn ahead and only waits to be sent.
     """
@@ -456,8 +450,8 @@ def build(sheet: str, cell: Cell, *, cheap: bool, drawn_already: bool = False) -
     try:
         if not drawn_already:
             what, detail = draw(sheet, cell, cheap=cheap, locked=True)
-            if what == "flat":
-                return "flat", detail
+            if what != "drawn":
+                return what, detail
         sending = True
         return "built", send(sheet, cell)
     except Stop as stop:
@@ -517,6 +511,36 @@ def save_ahead(sheet: str, cells: list[Cell]) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(cell_text(cell) + "\n" for cell in cells), encoding="utf-8")
+
+
+# Cells whose redraw failed the quality check. The seed is fixed per cell, so a redraw would fail
+# the same way: no run draws them again until their line is deleted from this file.
+SKIP_FILE = "build_cells.skip"
+
+
+def skip_path(sheet: str) -> Path:
+    return ROOT / "work" / sheet / SKIP_FILE
+
+
+def load_skip(sheet: str) -> set[Cell]:
+    try:
+        lines = skip_path(sheet).read_text(encoding="utf-8").split()
+    except OSError:
+        return set()
+    cells: set[Cell] = set()
+    for line in lines:
+        try:
+            cells.add(parse_cell(line))
+        except argparse.ArgumentTypeError:
+            continue
+    return cells
+
+
+def add_skip(sheet: str, cell: Cell) -> None:
+    path = skip_path(sheet)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as file:
+        file.write(cell_text(cell) + "\n")
 
 
 def send_ahead(sheet: str, ahead: list[Cell]) -> tuple[list[str], list[str]]:
@@ -589,13 +613,6 @@ def parse_cell(text: str) -> Cell:
     return int(found.group(1)), int(found.group(2))
 
 
-def parse_part(text: str) -> tuple[int, int]:
-    found = re.fullmatch(r"(\d+)/(\d+)", text)
-    if not found or not 1 <= int(found.group(1)) <= int(found.group(2)):
-        raise argparse.ArgumentTypeError(f"--part is like 1/2: {text!r}")
-    return int(found.group(1)), int(found.group(2))
-
-
 def parse_until(text: str) -> datetime:
     """HH:MM, local time: the next time the clock shows it."""
     found = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
@@ -609,7 +626,7 @@ def parse_until(text: str) -> datetime:
 
 
 def main(argv: list[str] | None = None) -> int:
-    global LOG, DEADLINE, PART
+    global LOG, DEADLINE
     parser = argparse.ArgumentParser(description="Build cells one after another, by itself, until told to stop.")
     parser.add_argument("sheet")
     parser.add_argument("cell", type=parse_cell, nargs="?", help="where to start, like 85_65 (default: on from your newest cell, or where rutor claim --next would)")
@@ -619,9 +636,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ahead", type=int, default=5, metavar="N", help="while five cells wait for review, draw up to N more ahead, to send as reviews let them (default 5, 0 to only wait)")
     parser.add_argument("--review-wait", type=int, default=30, metavar="MIN", help="minutes between asks while five cells wait for review and nothing is left to draw ahead (default 30)")
     parser.add_argument("--cheap", action="store_true", help="redraw only in a cheap SE3 hour, waiting with the lock held")
-    parser.add_argument("--part", type=parse_part, help="with two machines on one login: 1/2 on one, 2/2 on the other, so they never draw the same cell")
     args = parser.parse_args(argv)
-    PART = args.part
 
     LOG = Log(ROOT / "work" / "logs" / f"build_cells-{datetime.now():%Y%m%d-%H%M%S}.log")
     DEADLINE = args.until
@@ -637,6 +652,8 @@ def main(argv: list[str] | None = None) -> int:
     save_ahead(sheet, ahead)
     tried |= set(ahead)
     mine |= set(ahead)
+    skipped = load_skip(sheet)
+    tried |= skipped
     # The cell to claim next. None: let rutor claim --next pick.
     target: Cell | None = args.cell
     # Where the next free cell is looked for: the cell built last, or the start.
@@ -644,6 +661,7 @@ def main(argv: list[str] | None = None) -> int:
     # The first line's direction, while the line lasts.
     line = STEPS[args.step] if args.cell else None
     flat_run = 0
+    failed_run = 0
     ended, normal = "", True
 
     # The next cell is chosen when it is needed: after what was drawn ahead has had its chance.
@@ -672,6 +690,8 @@ def main(argv: list[str] | None = None) -> int:
             unmark(sheet)  # a mark with no lock behind it: the lock ran out, or was given back by hand
         if ahead:
             say(f"drawn ahead from before, to send first: {', '.join(cell_text(c) for c in ahead)}")
+        if skipped:
+            say(f"passed by, failed the quality check before ({skip_path(sheet)}): {', '.join(cell_text(c) for c in sorted(skipped))}")
         if args.cell is None:
             # Go on from where the last run left off: its newest cell drawn ahead, else this
             # login's newest cell on the sheet. With neither, rutor claim --next picks.
@@ -764,6 +784,7 @@ def main(argv: list[str] | None = None) -> int:
                     mine.add(cell)
                     near = cell
                     flat_run = 0
+                    failed_run = 0
                     if what == "built":
                         built.append(f"{cell_text(cell)} {detail}")
                         say(f"built: {sheet} {cell_text(cell)}, waiting for review")
@@ -772,6 +793,15 @@ def main(argv: list[str] | None = None) -> int:
                             ahead.append(cell)
                         save_ahead(sheet, ahead)
                         say(f"drawn ahead: {sheet} {cell_text(cell)}, sent when the service takes another ({len(ahead)} waiting to be sent)")
+                elif what == "failed":
+                    add_skip(sheet, cell)
+                    passed.append(f"{cell_text(cell)} failed the quality check: {detail}")
+                    say(f"passed by: {sheet} {cell_text(cell)} (failed the quality check; added to {SKIP_FILE})")
+                    failed_run += 1
+                    if failed_run >= FAILED_IN_A_ROW:
+                        raise Stop(f"{FAILED_IN_A_ROW} cells in a row failed the quality check: look at the check: lines above before going on.")
+                    if near is None:
+                        near = cell
                 else:
                     passed.append(f"{cell_text(cell)} flat: {detail}")
                     say(f"passed by: {sheet} {cell_text(cell)} (flat)")
@@ -786,8 +816,8 @@ def main(argv: list[str] | None = None) -> int:
             # Where next: along the first line while it lasts, then beside what is drawn.
             if line and target is not None:
                 step = (target[0] + line[0], target[1] + line[1])
-                # Past the other machine's cells: the one it holds, and with --part, its half.
-                while step[0] >= 0 and step[1] >= 0 and (step in tried or not in_part(step)):
+                # Past cells already tried: the one another machine holds, and ones that failed before.
+                while step[0] >= 0 and step[1] >= 0 and step in tried:
                     step = (step[0] + line[0], step[1] + line[1])
                 if step[0] >= 0 and step[1] >= 0:
                     target = step
