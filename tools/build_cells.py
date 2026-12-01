@@ -35,10 +35,12 @@ does what AGENTS.md says where a person would otherwise be asked:
   no login, or a clone older than the service needs (update_needed): only a person can mend
   those, so it says what to run, sends a desktop notice, and asks again every 5 minutes until it
   is mended, keeping a drawn cell's lock. Then it goes on by itself. --until ends the wait.
-- A cell whose redraw fails the quality check is given back and passed by, never sent. Its
-  picture is kept. The seed is fixed per cell, so it would fail again: it is written to
-  work/<sheet>/build_cells.skip and later runs pass it by too. Delete a line there to try that
-  cell again. Three failures in a row stop the run: something is wrong beyond one cell.
+- A redraw that fails the quality check is drawn again with another seed, up to REDRAW_TRIES
+  redraws in all: rutor's own seed is fixed per cell, so the same redraw would fail the same way.
+  When every seed fails, the cell is given back and passed by, never sent. Its last picture is
+  kept, and it is written to work/<sheet>/build_cells.skip so later runs pass it by too. Delete
+  a line there to try that cell again. Three such cells in a row stop the run: something is wrong
+  beyond one cell.
 - A missing piece on this machine or a refusal it does not know stops the run, and the lock is
   given back.
 - Ctrl-C stops the running command and gives the cell back, except while it is being sent.
@@ -52,6 +54,7 @@ PIXELBYGGET_ variable, or hold two cells. Those first steps are a person's, once
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -79,6 +82,7 @@ SE3_LONGEST_WAIT = timedelta(hours=24)
 UPLOAD_RETRY = timedelta(hours=1)
 FLAT_IN_A_ROW = 5
 FAILED_IN_A_ROW = 3
+REDRAW_TRIES = 4
 
 # What a refusal that stops the run means, in a sentence. Nothing was locked by any of them.
 LIMITS = {
@@ -374,6 +378,12 @@ def claim(sheet: str, cell: Cell | None) -> tuple[str, Cell | None, str]:
     raise Stop(f"the service refused {' '.join(args[1:])} ({reason or 'no reason given'}): {why}. Nothing was locked.")
 
 
+def retry_seed(sheet: str, cell: Cell, attempt: int) -> int:
+    """The seed of a redraw after the first, the same on every machine and every run."""
+    digest = hashlib.sha256(f"{sheet}:{cell_text(cell)}:retry{attempt}".encode()).digest()
+    return int.from_bytes(digest[:4], "big")
+
+
 def draw(sheet: str, cell: Cell, *, cheap: bool, locked: bool) -> tuple[str, str]:
     """Render and redraw a cell. Returns ("drawn", ""), ("flat", detail) or ("failed", detail). Raises Stop.
 
@@ -388,17 +398,24 @@ def draw(sheet: str, cell: Cell, *, cheap: bool, locked: bool) -> tuple[str, str
         return "flat", f"{'given back; ' if locked else ''}the picture is {ROOT / 'work' / sheet / f'{name}.src.png'}"
     if code != 0:
         raise Stop(f"rutor render {sheet} {name} exited {code}")
-    redraw = ["redraw", sheet, name] + (["--wait-for-cheap"] if cheap else [])
-    while True:
-        code, out = run_step(*redraw)
-        if code != 6:
+    for attempt in range(REDRAW_TRIES):
+        redraw = ["redraw", sheet, name] + (["--wait-for-cheap"] if cheap else [])
+        if attempt:
+            redraw += ["--seed", str(retry_seed(sheet, cell, attempt))]
+        while True:
+            code, out = run_step(*redraw)
+            if code != 6:
+                break
+            now = datetime.now(timezone.utc)
+            until = cheap_hour(out) or now + timedelta(hours=1)
+            until = min(max(until, now), now + SE3_LONGEST_WAIT) + timedelta(minutes=1)
+            held = f"{name} stays locked" if locked else f"{name} is drawn ahead"
+            say(f"the SE3 price is high; {held}, waiting until {until.astimezone():%Y-%m-%d %H:%M}")
+            time.sleep((until - now).total_seconds())
+        if code != 5:
             break
-        now = datetime.now(timezone.utc)
-        until = cheap_hour(out) or now + timedelta(hours=1)
-        until = min(max(until, now), now + SE3_LONGEST_WAIT) + timedelta(minutes=1)
-        held = f"{name} stays locked" if locked else f"{name} is drawn ahead"
-        say(f"the SE3 price is high; {held}, waiting until {until.astimezone():%Y-%m-%d %H:%M}")
-        time.sleep((until - now).total_seconds())
+        if attempt + 1 < REDRAW_TRIES:
+            say(f"{name} failed the quality check; drawing it again with another seed ({attempt + 2}/{REDRAW_TRIES})")
     if code == 5:
         if locked:
             release(sheet, cell)
@@ -796,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
                 elif what == "failed":
                     add_skip(sheet, cell)
                     passed.append(f"{cell_text(cell)} failed the quality check: {detail}")
-                    say(f"passed by: {sheet} {cell_text(cell)} (failed the quality check; added to {SKIP_FILE})")
+                    say(f"passed by: {sheet} {cell_text(cell)} (failed the quality check with {REDRAW_TRIES} seeds; added to {SKIP_FILE})")
                     failed_run += 1
                     if failed_run >= FAILED_IN_A_ROW:
                         raise Stop(f"{FAILED_IN_A_ROW} cells in a row failed the quality check: look at the check: lines above before going on.")

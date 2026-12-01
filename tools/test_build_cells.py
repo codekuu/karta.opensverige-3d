@@ -409,9 +409,34 @@ class BuildCellsTests(unittest.TestCase):
 
     # ---- stops
 
-    def test_a_failed_check_is_not_sent_given_back_skipped_and_the_run_goes_on(self):
-        code, calls, out = self.run_cells({("redraw", "85_65"): [(5, "check: no match with the source: peak 0.033 (limit 0.04)")]})
+    FAIL = (5, "check: land in the water: 4.01% of the source's open water is drawn as land (limit 0.1%)")
+
+    def redraws(self, calls, cell):
+        return [c for c in calls if c.startswith(f"redraw stockholm-norr {cell}")]
+
+    def test_a_failed_check_is_drawn_again_with_other_seeds_and_sent_when_one_passes(self):
+        code, calls, out = self.run_cells({("redraw", "85_65"): [self.FAIL, self.FAIL]})
         self.assertEqual(code, 0, out)
+        tries = self.redraws(calls, "85_65")
+        self.assertEqual(len(tries), 3)
+        self.assertNotIn("--seed", tries[0], "the first redraw keeps rutor's own seed")
+        seeds = [t.split("--seed ")[1] for t in tries[1:]]
+        self.assertEqual(len(set(seeds)), 2, "each retry has a seed of its own")
+        self.assertEqual(uploads(calls), ["85_65"])
+        self.assertFalse(releases(calls))
+        self.assertFalse(self.skip_file.exists())
+        self.assertIn("drawing it again with another seed (2/4)", out)
+
+    def test_the_retry_seeds_are_the_same_on_every_run(self):
+        module = load()
+        self.assertEqual(module.retry_seed("s", (85, 65), 1), module.retry_seed("s", (85, 65), 1))
+        self.assertNotEqual(module.retry_seed("s", (85, 65), 1), module.retry_seed("s", (85, 65), 2))
+        self.assertNotEqual(module.retry_seed("s", (85, 65), 1), module.retry_seed("s", (85, 66), 1))
+
+    def test_a_cell_that_fails_with_every_seed_is_given_back_skipped_and_the_run_goes_on(self):
+        code, calls, out = self.run_cells({("redraw", "85_65"): [self.FAIL] * 4})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.redraws(calls, "85_65")), 4)
         self.assertEqual(releases(calls), ["85_65"])
         self.assertEqual(uploads(calls), ["85_66"])
         self.assertEqual(self.skip_file.read_text().split(), ["85_65"])
@@ -432,7 +457,7 @@ class BuildCellsTests(unittest.TestCase):
     def test_a_cell_drawn_ahead_that_fails_is_skipped_with_nothing_to_give_back(self):
         wait = (2, "error: refused: too_many_waiting: Five of your cells are waiting for review.")
         code, calls, out = self.run_cells(
-            {("claim", "85_66"): [wait], ("redraw", "85_66"): [(5, "check: x")], ("claim", "85_67"): [(2, "refused: no_cell: x")]},
+            {("claim", "85_66"): [wait], ("redraw", "85_66"): [(5, "check: x")] * 4, ("claim", "85_67"): [(2, "refused: no_cell: x")]},
             argv=("stockholm-norr", "85_65", "--count", "2"),
             grid=hand_grid(set()),
         )
@@ -441,7 +466,7 @@ class BuildCellsTests(unittest.TestCase):
         self.assertFalse(self.ahead_file.exists())
 
     def test_three_failed_checks_in_a_row_stop_the_run(self):
-        table = {("redraw", f"85_{r}"): [(5, "check: x")] for r in range(60, 70)}
+        table = {("redraw", f"85_{r}"): [(5, "check: x")] * 4 for r in range(60, 70)}
         code, calls, out = self.run_cells(table, argv=("stockholm-norr", "85_60"))
         self.assertEqual(code, 1, out)
         self.assertEqual(releases(calls), ["85_60", "85_61", "85_62"])
