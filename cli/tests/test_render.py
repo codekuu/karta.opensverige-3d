@@ -710,7 +710,7 @@ class RenderTests(unittest.TestCase):
         manifest_path = work / "64_59.manifest.json"
         self.assertEqual(png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertEqual(manifest["pipeline"], "2026.12-a")
+        self.assertEqual(manifest["pipeline"], "2026.11-a")
         self.assertEqual(manifest["seed"], 7)
         self.assertEqual(manifest["width"], 1536)
         self.assertEqual(manifest["height"], 1536)
